@@ -7,6 +7,7 @@ import { normalizeProjectInspection } from "./project-normalizer.mjs";
 import { blockedRetryDelayMs, describeWorkerError } from "./runtime-policy.mjs";
 import { budgetAllowsApprovedPrice } from "./budget-policy.mjs";
 import { blockedCountry, projectSeenKeys } from "./candidate-policy.mjs";
+import { eligiblePonishaAlert, isFreshPonishaAlert, readPonishaAlertSnapshot } from "./ponisha-alert-policy.mjs";
 
 const VERSION = "0.7.5";
 const root = path.resolve(import.meta.dirname, "../..");
@@ -224,6 +225,11 @@ async function flushPendingNotifications() {
     await persistPendingNotifications();
     await atomicWrite(seenFile, JSON.stringify([...seen].slice(-5000)));
     console.log(`notification outbox: dropped ${paused.length} paused-market item(s)`);
+  }
+  const eligible = pendingNotifications.filter((project) => project.site !== "ponisha" || isFreshPonishaAlert(project));
+  if (eligible.length !== pendingNotifications.length) {
+    pendingNotifications = eligible;
+    await persistPendingNotifications();
   }
   const batch = pendingNotifications.slice(0, notificationBatchSize);
   for (const project of batch) {
@@ -444,8 +450,21 @@ async function scanSiteOnce(site) {
           if (wasSeen(inspected)) continue;
           await clearInspectionFailure({ ...inspected, site });
           console.log(`candidate inspected: ${site} ${inspected.url}`);
+          const ponishaAlert = site === "ponisha"
+            ? await withinTimeout("Ponisha alert check", () => detailPage.evaluate(readPonishaAlertSnapshot))
+            : null;
+          if (site === "ponisha" && !eligiblePonishaAlert(ponishaAlert)) {
+            if (Number.isInteger(ponishaAlert?.count) && ponishaAlert.open) {
+              markSeen(inspected);
+            } else {
+              await recordInspectionFailure(inspected, new Error("Open status or total bid count not verified"));
+            }
+            console.log(`skip ${site} ${inspected.url}: redesign, open status or 0–4 bids not verified`);
+            continue;
+          }
           candidates.push({
             ...inspected,
+            ...(ponishaAlert ? { ponishaAlert, proposalCount: ponishaAlert.count, proposalCountSource: "explicit", competitionConfidence: "high" } : {}),
             capturedAt: new Date().toISOString(),
             status: "generated",
             bid: "",
